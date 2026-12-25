@@ -52,8 +52,23 @@ async function geminiTranscribe(file: string, lang: string | undefined, prev: st
   throw new Error(last || 'gemini failed');
 }
 
-async function whisper(file: string, key: string, lang: string | undefined, prompt: string | undefined, job?: Job): Promise<string> {
+// Groq's free Whisper tier is ~2 hours of audio a day. Track it, and when it runs out go straight to Gemini
+// instead of making the student wait on a 429.
+const WHISPER_DAILY_SECONDS = Number(process.env.GROQ_WHISPER_DAILY_SECONDS || 7200);
+let whisperDay = new Date().toISOString().slice(0, 10);
+let whisperSeconds = 0;
+let whisperSkipUntil = 0;
+
+function whisperBudgetLeft(): number {
+  const d = new Date().toISOString().slice(0, 10);
+  if (d !== whisperDay) { whisperDay = d; whisperSeconds = 0; }
+  return WHISPER_DAILY_SECONDS - whisperSeconds;
+}
+
+async function whisper(file: string, key: string, lang: string | undefined, prompt: string | undefined, job?: Job, quickFail = false): Promise<string> {
   const started = Date.now();
+  if (Date.now() < whisperSkipUntil) throw new Error('whisper paused');
+  if (whisperBudgetLeft() <= 0) throw new Error('whisper daily audio budget spent');
   for (let attempt = 0; attempt < 12; attempt++) {
     const fd = new FormData();
     fd.append('file', new Blob([fs.readFileSync(file)], { type: 'audio/mpeg' }), 'audio.mp3');
@@ -64,7 +79,17 @@ async function whisper(file: string, key: string, lang: string | undefined, prom
     if (prompt) fd.append('prompt', prompt.slice(-200));
     let r: Response | null = null;
     try { r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', { method: 'POST', headers: { Authorization: `Bearer ${key}` }, body: fd, signal: AbortSignal.timeout(120000) }); } catch { r = null; }
-    if (r && r.ok) { if (job) job.note = ''; return ((await r.json()) as any).text || ''; }
+    if (r && r.ok) {
+      if (job) job.note = '';
+      whisperSeconds += 600; // one chunk of a lecture; toChunks() cuts at 10 minutes
+      return ((await r.json()) as any).text || '';
+    }
+    if (quickFail) {
+      // Whisper was the first choice and the free tier is busy: pause it and let Gemini take this chunk now.
+      whisperSkipUntil = Date.now() + 10 * 60e3;
+      if (r && r.status === 429) whisperSeconds = Math.max(whisperSeconds, WHISPER_DAILY_SECONDS);
+      throw new Error('whisper busy ' + (r ? r.status : 'network'));
+    }
     if (!r || r.status === 429 || r.status >= 500) {
       // Free-tier limits: wait as long as the server asks (up to 15 min), keeping the user informed.
       const ra = r ? Number(r.headers.get('retry-after')) : 0;
@@ -92,11 +117,23 @@ export async function transcribeJob(job: Job, buf: Buffer | string, ext: string,
     if (!chunks.length) throw new Error('No audio track found');
     const parts: string[] = [];
     let usedGemini = 0, usedWhisper = 0;
+    // TRANSCRIBE_ORDER=whisper,gemini (default: Whisper first) or gemini,whisper.
+    const whisperFirst = !(process.env.TRANSCRIBE_ORDER || '').toLowerCase().startsWith('gemini');
     for (let i = 0; i < chunks.length; i++) {
       job.stage = 'transcribe'; job.progress = 10 + Math.round((i / chunks.length) * 75);
+      const prev = parts[parts.length - 1];
       let piece = '';
-      try { piece = (await geminiTranscribe(chunks[i], opts.lang, parts[parts.length - 1])).trim(); usedGemini++; }
-      catch (e: any) { console.warn('gemini transcribe fallback:', e?.message); piece = (await whisper(chunks[i], opts.key, opts.lang, parts[parts.length - 1], job)).trim(); usedWhisper++; }
+      const byGemini = async () => { piece = (await geminiTranscribe(chunks[i], opts.lang, prev)).trim(); if (piece) usedGemini++; };
+      const byWhisper = async (quick: boolean) => { piece = (await whisper(chunks[i], opts.key, opts.lang, prev, job, quick)).trim(); if (piece) usedWhisper++; };
+      try {
+        if (whisperFirst) await byWhisper(true);
+        else await byGemini();
+      } catch (e: any) {
+        console.warn((whisperFirst ? 'whisper' : 'gemini') + ' transcribe fallback:', e?.message);
+        if (whisperFirst) await byGemini();
+        else await byWhisper(false);
+      }
+      if (!piece) throw new Error('empty transcript chunk ' + (i + 1));
       parts.push(piece);
     }
     const transcription = parts.filter(Boolean).join('\n\n');

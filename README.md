@@ -101,3 +101,34 @@ npx cap open android
 سيفتح لك **Android Studio**، ومن القائمة العلوية اضغط:
 `Build > Build Bundle(s) / APK(s) > Build APK(s)`
 وسيتم إنشاء ملف الـ APK وتثبيته مباشرة على هاتفك أو محاكي الأندرويد!
+
+## الذكاء الاصطناعي: مزودين وأقسام
+
+كل قسم في التطبيق بيبدأ من مزود AI مختلف، ولو المزود ده خلص حصته المجانية أو وقع، الطلب بينتقل
+للي بعده من غير ما الطالب يحس. الحصص بتتحسب لكل مفتاح على حدة (في الدقيقة والنهاردة).
+
+| القسم | أول مزود | بعده | بعده |
+|---|---|---|---|
+| تلخيص | Gemini | Groq | Cerebras |
+| أسئلة | Groq | Cerebras | Gemini |
+| فلاش كاردز | Cerebras | Mistral | Groq |
+| خرائط ذهنية | Mistral | GLM | Groq |
+| شات | Gemini | Groq | OpenRouter |
+| شرح | Groq | Gemini | Qwen |
+| تفريغ صوت | Groq Whisper | Gemini | — |
+
+المزودين المدعومين: Gemini، Groq، Cerebras، Mistral، HuggingFace، OpenRouter، GitHub Models،
+SambaNova، NVIDIA NIM، GLM (Zhipu)، Qwen (DashScope)، وPollinations (بدون مفتاح).
+
+- كل مزود بيتفعّل أول ما مفتاحه يتحط في البيئة؛ اللي من غير مفتاح بيتخطى.
+- الحصص المجانية لكل مزود بتتظبط من متغيرات `*_RPM` و`*_RPD` (شوف `.env.example`).
+- تقدر تغيّر ترتيب كل قسم من غير كود عن طريق `SECTION_ROUTES` (JSON).
+- `GET /api/ai-providers` بيرجّع حالة كل مزود (متظبط ولا لأ، استُخدم كام النهاردة، آخر أخطاء) من غير ما يظهر أي مفتاح.
+
+### التفريغ والتلخيص (الأهم)
+- التفريغ: Whisper على Groq الأول، ولو الحصة المجانية خلصت أو رجّع 429 الطلب بيكمل على Gemini فورًا
+  (مش بيستنى). تقدر تعكس الترتيب بـ `TRANSCRIBE_ORDER=gemini,whisper`.
+- الحصة المجانية لـ Whisper حوالي ساعتين صوت في اليوم لكل مفتاح (`GROQ_WHISPER_DAILY_SECONDS`)،
+  فلو الطلاب كتير الترتيب الأفضل هو Gemini الأول.
+- التلخيص: Gemini الأول دايمًا، وبعده Groq ثم Cerebras.
+- `/api/ai-providers` بيرجّع `warnings` لما أي مزود يوصل ٨٠٪ من حصته اليومية، وفي لوج كل ١٠ دقايق.

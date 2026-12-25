@@ -1,6 +1,6 @@
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
-import { getAi, geminiHealth, geminiKeys, geminiModels } from './ai';
+import { getAi, geminiHealth, geminiKeys, geminiModels, providerStatus, sectionRoutes, recentErrors, budgetWarnings } from './ai';
 import { jobs, transcribeJob, Job } from './src/server/transcribe';
 import dotenv from 'dotenv';
 import fs from 'fs';
@@ -149,7 +149,7 @@ function authLevel(req: express.Request): 'admin' | 'student' | null {
 }
 app.use('/api', (req, res, next) => {
   const p = req.path;
-  if (p === '/status' || p === '/ads-config' || p === '/contact' || p.startsWith('/auth/')) return next();
+  if (p === '/status' || p === '/ads-config' || p === '/contact' || p === '/ai-providers' || p.startsWith('/auth/')) return next();
   const lvl = authLevel(req);
   if (p.startsWith('/admin/')) return lvl === 'admin' ? next() : res.status(401).json({ error: 'Admin sign-in required.' });
   if (lvl) return next();
@@ -180,7 +180,10 @@ app.post('/api/transcribe-file', ipLimit('ai', 90, 60e3, 'طلبات كتير ف
 app.post('/api/youtube', ipLimit('ai', 90, 60e3, 'طلبات كتير في وقت قصير.'), quota('youtube', phoneOf, mark));
 
 app.get('/api/status', async (_req, res) => {
-  const providers = { gemini: !!process.env.GEMINI_API_KEY, groq: !!process.env.GROQ_API_KEY, huggingface: !!process.env.HF_API_KEY, openrouter: !!process.env.OPENROUTER_API_KEY, fallback: 'pollinations' };
+  const all = providerStatus();
+  const providers: Record<string, any> = {};
+  for (const p of all) providers[p.id] = p.configured;
+  providers.fallback = 'pollinations';
   const isKeyConfigured = true; // AI answers always have at least the free fallback
   res.json({
     status: 'online',
@@ -192,6 +195,17 @@ app.get('/api/status', async (_req, res) => {
     version: '2.0.0',
     supportedLanguages: Object.keys(SUPPORTED_LANGUAGES),
     load: queueStats(),
+  });
+});
+
+// Which free AI provider serves which section, and how much of each free budget is left today.
+// Counts only: no key ever leaves this process.
+app.get('/api/ai-providers', (_req, res) => {
+  res.json({
+    providers: providerStatus(),
+    sections: sectionRoutes(),
+    warnings: budgetWarnings(),
+    recentErrors: recentErrors(),
   });
 });
 
@@ -216,7 +230,7 @@ app.post('/api/speakers', ipLimit('ai', 30, 60e3, 'طلبات كتير. استن
     const outs: string[] = [];
     for (let i = 0; i < chunks.length; i++) {
       const prompt = `Below is part ${i + 1} of ${chunks.length} of a speech-to-text transcript. Split it into turns and put a speaker label at the start of each turn, like "المتحدث 1:" / "المتحدث 2:" (use the transcript's language; if only one person seems to talk, use a single label). Decide changes of speaker only from the wording (questions and answers, greetings, thanks, direct address). Keep speaker numbering consistent with the previous part. Do NOT change, add, remove or fix any words. Output only the labeled transcript.${i > 0 ? '\nLast labeled text so far: ' + outs[i - 1].slice(-300) : ''}\n\nTranscript part:\n"""${chunks[i]}"""`;
-      const response: any = await ai.models.generateContent({ model: TEXT_MODEL, contents: prompt });
+      const response: any = await ai.models.generateContent({ model: TEXT_MODEL, contents: prompt, section: 'speakers' });
       const out = String(response?.text || '').trim();
       if (!out) throw new Error('empty');
       outs.push(out);
@@ -351,6 +365,7 @@ ${numbered ? `\nStudent's study material, split into numbered passages:\n"""${nu
     const chatPromise = ai.models.generateContent({
       model: TEXT_MODEL,
       contents: normalizedContents,
+      section: 'chat',
       config: {
         systemInstruction: systemPrompt,
       },
@@ -432,6 +447,7 @@ Return ONLY valid JSON matching this schema:
     const aiPromise = ai.models.generateContent({
       model: TEXT_MODEL,
       contents: prompt,
+      section: 'summary',
       config: {
         responseMimeType: 'application/json',
       },
@@ -540,6 +556,7 @@ Return ONLY a valid JSON array:
     const aiPromise = ai.models.generateContent({
       model: TEXT_MODEL,
       contents: prompt,
+      section: 'quiz',
       config: {
         responseMimeType: 'application/json',
       },
@@ -612,6 +629,7 @@ Return ONLY a valid JSON array:
     const aiPromise = ai.models.generateContent({
       model: TEXT_MODEL,
       contents: prompt,
+      section: 'flashcards',
       config: {
         responseMimeType: 'application/json',
       },
@@ -693,6 +711,7 @@ Return ONLY valid JSON:
     const aiPromise = ai.models.generateContent({
       model: TEXT_MODEL,
       contents: prompt,
+      section: 'mindmap',
       config: {
         responseMimeType: 'application/json',
       },
@@ -733,7 +752,7 @@ app.post('/api/transcribe-start', async (req, res) => {
     summarize: async (text: string) => {
       const ai = getGeminiClient(); if (!ai) throw new Error('no ai');
       const body = text.length > 30000 ? text.slice(0, 20000) + '\n...\n' + text.slice(-9000) : text;
-      const r: any = await ai.models.generateContent({ model: TEXT_MODEL, contents: `Summarize this lecture transcript strictly in ${langMeta.name}. Respond ONLY with JSON {"summary":"concise academic summary","keyPoints":["5-8 key exam points"]}.\n"""${body}"""`, config: { responseMimeType: 'application/json' } });
+      const r: any = await ai.models.generateContent({ model: TEXT_MODEL, contents: `Summarize this lecture transcript strictly in ${langMeta.name}. Respond ONLY with JSON {"summary":"concise academic summary","keyPoints":["5-8 key exam points"]}.\n"""${body}"""`, section: 'summary', config: { responseMimeType: 'application/json' } });
       const j = extractJson(r?.text || '{}'); return { summary: j.summary || '', keyPoints: Array.isArray(j.keyPoints) ? j.keyPoints : [] };
     },
   });
@@ -780,7 +799,7 @@ app.post('/api/transcribe-file', async (req, res) => {
     summarize: async (text: string) => {
       const ai = getGeminiClient(); if (!ai) throw new Error('no ai');
       const body = text.length > 30000 ? text.slice(0, 20000) + '\n...\n' + text.slice(-9000) : text;
-      const r: any = await ai.models.generateContent({ model: TEXT_MODEL, contents: `Summarize this lecture transcript strictly in ${langMeta.name}. Respond ONLY with JSON {"summary":"concise academic summary","keyPoints":["5-8 key exam points"]}.\n"""${body}"""`, config: { responseMimeType: 'application/json' } });
+      const r: any = await ai.models.generateContent({ model: TEXT_MODEL, contents: `Summarize this lecture transcript strictly in ${langMeta.name}. Respond ONLY with JSON {"summary":"concise academic summary","keyPoints":["5-8 key exam points"]}.\n"""${body}"""`, section: 'summary', config: { responseMimeType: 'application/json' } });
       const j = extractJson(r?.text || '{}'); return { summary: j.summary || '', keyPoints: Array.isArray(j.keyPoints) ? j.keyPoints : [] };
     },
   });
@@ -853,6 +872,7 @@ Respond ONLY with valid JSON:
     try {
       const transcribePromise = ai.models.generateContent({
         model: TRANSCRIBE_MODEL,
+        section: 'transcribe',
         contents: {
           parts: [audioPart, { text: promptText }],
         },
@@ -880,6 +900,7 @@ Respond ONLY with valid JSON:
       usedEngine = 'AI Tutor';
       const flashPromise = ai.models.generateContent({
         model: TEXT_MODEL,
+        section: 'transcribe',
         contents: {
           parts: [audioPart, { text: promptText }],
         },
